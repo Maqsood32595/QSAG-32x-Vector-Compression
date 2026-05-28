@@ -7,6 +7,8 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 import uvicorn
 import time
+import math
+import re
 
 app = FastAPI(title="QSAG Local Embedder Core", version="1.0.0")
 
@@ -50,6 +52,104 @@ class IngestRequest(BaseModel):
 class QueryRequest(BaseModel):
     query: str
     top_k: int = 5
+
+class BM25Index:
+    def __init__(self, corpus: list[dict], k1=1.5, b=0.75):
+        self.k1 = k1
+        self.b = b
+        self.corpus = corpus  # List of {"id": uuid, "text": text}
+        self.corpus_size = len(corpus)
+        
+        # Tokenize all documents
+        self.doc_lens = []
+        self.doc_freqs = []
+        self.df = {}
+        self.idf = {}
+        
+        total_len = 0
+        for doc in corpus:
+            tokens = self.tokenize(doc["text"])
+            self.doc_lens.append(len(tokens))
+            total_len += len(tokens)
+            
+            freqs = {}
+            for t in tokens:
+                freqs[t] = freqs.get(t, 0) + 1
+            self.doc_freqs.append(freqs)
+            
+            for t in freqs:
+                self.df[t] = self.df.get(t, 0) + 1
+                
+        self.avg_doc_len = (total_len / self.corpus_size) if self.corpus_size > 0 else 0
+        
+        # Compute IDF
+        for term, freq in self.df.items():
+            self.idf[term] = math.log((self.corpus_size - freq + 0.5) / (freq + 0.5) + 1.0)
+            
+    def tokenize(self, text: str) -> list[str]:
+        # Simple alphanumeric tokenizer for source code
+        return re.findall(r'[a-zA-Z0-9_]+', text.lower())
+        
+    def get_scores(self, query: str) -> dict[str, float]:
+        query_tokens = self.tokenize(query)
+        scores = {}
+        
+        for token in query_tokens:
+            if token not in self.idf:
+                continue
+            idf = self.idf[token]
+            for i, doc in enumerate(self.corpus):
+                freq = self.doc_freqs[i].get(token, 0)
+                if freq == 0:
+                    continue
+                doc_len = self.doc_lens[i]
+                numerator = freq * (self.k1 + 1)
+                denominator = freq + self.k1 * (1 - self.b + self.b * doc_len / self.avg_doc_len)
+                scores[doc["id"]] = scores.get(doc["id"], 0.0) + idf * (numerator / denominator)
+                
+        return scores
+
+def load_all_records() -> list[dict]:
+    if not os.path.exists(DATABASE_PATH):
+        return []
+        
+    with open(DATABASE_PATH, "rb") as db_file:
+        data = db_file.read()
+        
+    records = []
+    offset = 0
+    packed_size = 48
+    record_header_size = 16 + packed_size + 4
+    
+    while offset + record_header_size <= len(data):
+        uuid_bytes = data[offset:offset+16]
+        len_start = offset + 16 + packed_size
+        text_len = int.from_bytes(data[len_start:len_start+4], byteorder='little')
+        
+        text_bytes = data[len_start+4 : len_start+4+text_len]
+        try:
+            text = text_bytes.decode('utf-8')
+        except:
+            text = ""
+            
+        uuid_str = uuid_bytes.hex()
+        records.append({
+            "id": uuid_str,
+            "text": text
+        })
+        
+        offset = len_start + 4 + text_len
+        
+    return records
+
+bm25_index = None
+
+def get_bm25_index() -> BM25Index:
+    global bm25_index
+    if bm25_index is None:
+        records = load_all_records()
+        bm25_index = BM25Index(records)
+    return bm25_index
 
 def compute_embedding(text: str) -> list[float]:
     """
@@ -121,6 +221,10 @@ async def ingest_endpoint(request: IngestRequest):
         with open(DATABASE_PATH, "ab") as db_file:
             db_file.write(bytes(record_bytes))
             
+        # Reset cached BM25 index
+        global bm25_index
+        bm25_index = None
+            
         duration_us = (time.perf_counter_ns() - t0) / 1000.0
         
         return {
@@ -144,31 +248,54 @@ async def query_endpoint(request: QueryRequest):
     try:
         t0 = time.perf_counter_ns()
         
-        # 1. Get embedding for search query
+        # 1. Get embedding and quantize it
         query_vector = compute_embedding(request.query)
-        
-        # 2. Quantize the query vector
         query_packed = squeezer.quantize(query_vector)
         
-        # 3. Load full binary database into memory
+        # 2. Get BM25 scores for all docs in database
+        bm25 = get_bm25_index()
+        bm25_scores = bm25.get_scores(request.query)
+        
+        # 3. Read full database file to run POPCNT
         with open(DATABASE_PATH, "rb") as db_file:
             db_bytes = db_file.read()
             
-        # 4. Run native zero-deserialization POPCNT Hamming search in Rust
-        raw_results = squeezer.search_database(query_packed, db_bytes, request.top_k)
+        total_records = len(bm25.corpus)
+        if total_records == 0:
+            return {"results": [], "query_duration_us": 0}
+            
+        # We query Rust squeezer for ALL records to get exact Hamming distances
+        raw_results = squeezer.search_database(query_packed, db_bytes, total_records)
         
-        duration_us = (time.perf_counter_ns() - t0) / 1000.0
+        # 4. Normalize and merge scores
+        max_bm25 = max(bm25_scores.values()) if bm25_scores else 0.0
         
-        # Format results: raw_results is a list of tuples: (uuid_str, distance, text)
-        results = []
+        hybrid_results = []
         for uuid_str, distance, text in raw_results:
-            results.append({
+            vector_sim = 1.0 - (distance / 384.0)
+            
+            raw_bm25 = bm25_scores.get(uuid_str, 0.0)
+            bm25_sim = (raw_bm25 / max_bm25) if max_bm25 > 0.0 else 0.0
+            
+            # Combined score: 50% Vector, 50% BM25
+            combined_score = 0.5 * vector_sim + 0.5 * bm25_sim
+            
+            hybrid_results.append({
                 "id": uuid_str,
                 "hamming_distance": distance,
-                "bit_density": round((1.0 - (distance / 384.0)) * 100, 2), # % similarity
+                "vector_similarity": round(vector_sim * 100, 2),
+                "bm25_score": round(raw_bm25, 4),
+                "bm25_similarity": round(bm25_sim * 100, 2),
+                "bit_density": round(combined_score * 100, 2),
                 "text": text
             })
             
+        # Sort candidates by combined score descending
+        hybrid_results.sort(key=lambda x: x["bit_density"], reverse=True)
+        results = hybrid_results[:request.top_k]
+        
+        duration_us = (time.perf_counter_ns() - t0) / 1000.0
+        
         return {
             "results": results,
             "query_duration_us": duration_us
@@ -228,6 +355,8 @@ async def reset_endpoint():
     try:
         if os.path.exists(DATABASE_PATH):
             os.remove(DATABASE_PATH)
+        global bm25_index
+        bm25_index = None
         return {"status": "success", "message": "Database reset successfully."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
