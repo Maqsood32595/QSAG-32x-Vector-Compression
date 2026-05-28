@@ -1,0 +1,6 @@
+venv/
+model/
+target/
+__pycache__/
+*.bin
+.DS_Store
