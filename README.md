@@ -1,66 +1,62 @@
-# QSAG (Quantized Sparse-Aware Generation) Local Embedder
+# QSAG Local Embedder (AST-Aware Grandchild Chunking Branch)
 
-This repository contains an experimental, hyper-optimized local Retrieval-Augmented Generation (RAG) engine designed specifically for AI coding agents.
+This branch (`version1_ast_chunking`) implements structural, AST-aware codebase chunking using `tree-sitter`. Instead of slicing files blindly into fixed character blocks, it parses files into Abstract Syntax Trees, extracts functions/methods/rules, and prepends active scope context to prevent semantic blur.
 
-## What it does
-QSAG takes standard 384-dimensional floating-point embeddings (generated locally via an ONNX MiniLM model) and uses a custom native Rust module (`squeezer`) to quantize them into 48-byte binary arrays. This achieves exactly a **32x compression ratio** (from 1,536 bytes down to 48 bytes). 
+---
 
-Retrieval is performed completely in-memory using brute-force, zero-deserialization POPCNT (Hamming distance) bitwise operations directly in Rust.
+## Prerequisites
+* **Python 3.13**
+* **Rust compiler** (for building the native `squeezer` module)
+* Python packages installed in virtual environment:
+  * `tree-sitter`
+  * `tree-sitter-javascript`
+  * `tree-sitter-html`
+  * `tree-sitter-css`
 
-## How it helps in Local Coding
-Modern Large Language Models (LLMs) suffer from the "Lost in the Middle" phenomenon. If you feed an AI a 100,000-token codebase, its attention mechanism will often ignore or hallucinate critical structural logic located in the middle of the prompt.
+---
 
-QSAG solves this by enforcing a strict RAG workflow for local agents:
-1. **Surgical Precision:** Instead of passing the entire monolith to the LLM, QSAG instantly retrieves only the exact 3-4 relevant chunks of code.
-2. **Tiny Footprint:** Standard local vector databases (like ChromaDB or FAISS) uncompress floats into RAM, turning a 100MB codebase into a 1GB+ memory hog. QSAG's 32x compression allows you to run vector retrieval in the background with virtually zero memory overhead.
-3. **Speed:** By bypassing HNSW graph indices and relying purely on brute-force bitwise operations, codebase modifications can be instantly re-ingested and searched without computationally expensive graph re-balancing.
+## Simple Guide: How to Use
 
-## Quick Start: How to Use
-
-### 1. Setup the Environment
-Ensure you have Python and Rust installed. Create a virtual environment and compile the native Rust extension:
-```bash
+### 1. Setup and Build
+Compile the native Rust `squeezer` module and install python requirements:
+```powershell
 python -m venv venv
-# Activate venv (Windows)
 .\venv\Scripts\activate
-# Activate venv (Mac/Linux)
-source venv/bin/activate
-
-# Install dependencies and compile the Rust squeezer module
-pip install maturin fastapi uvicorn tokenizers onnxruntime
+pip install -r requirements.txt   # or manual pip install maturin fastapi uvicorn tokenizers onnxruntime tree-sitter tree-sitter-javascript tree-sitter-html tree-sitter-css
 maturin develop --release
-```
-
-### 2. Download the Model
-Run the setup script to download the Xenova MiniLM ONNX model weights and tokenizer:
-```bash
 python setup_onnx.py
 ```
 
-### 3. Start the Engine
-Start the local FastAPI server:
-```bash
-python embedder.py
+### 2. Start the Local Server
+Launch the FastAPI vector database and embedding server:
+```powershell
+.\venv\Scripts\python.exe embedder.py
 ```
-The engine runs locally on `http://127.0.0.1:8000`.
+The server will run on `http://127.0.0.1:8000`.
 
-### 4. API Endpoints
-**Ingest Code:** Send code chunks to be 32x compressed and saved to the binary database.
-```bash
-curl -X POST http://127.0.0.1:8000/ingest \
--H "Content-Type: application/json" \
--d '{"id": "file1_chunk1", "text": "function createSpline() { ..."}'
+### 3. Ingest the Codebase
+To clear the existing database, parse the codebase files structurally via `tree-sitter`, and index them:
+```powershell
+.\venv\Scripts\python.exe ingest_ast.py
 ```
+*Note: This script will skip minified `.min.js` third-party vendor scripts and split lines longer than 1000 characters to prevent token truncation.*
 
-**Query Code:** Perform a blazing fast POPCNT hamming search to find relevant code.
-```bash
-curl -X POST http://127.0.0.1:8000/query \
--H "Content-Type: application/json" \
--d '{"query": "find spline logic", "top_k": 5}'
+### 4. Query the Database
+To test the vector database retrieval performance:
+```powershell
+.\venv\Scripts\python.exe test_query.py
 ```
 
-## Limitations & Real-World Constraints
-* **Semantic Loss:** Quantizing 32-bit floats into 1-bit booleans introduces mathematical information loss. This tool is highly effective at finding specific codebase concepts (e.g., "Catmull-Rom Spline function"), but will perform worse than full-float cosine similarity on highly abstract or nuanced semantic queries.
-* **Scale Ceiling:** The brute-force POPCNT approach is lightning fast for codebase-scale data (up to a few million chunks). Do not use this for web-scale search (e.g., searching Wikipedia). At global scale, you must use HNSW graphs.
+### 5. Compare with Flat Chunker
+To compare the record count, database file sizes, and chunk lengths between the old flat chunker and this new AST chunker:
+```powershell
+.\venv\Scripts\python.exe compare_databases.py
+```
 
-> **Warning:** This architecture is highly experimental and currently in active development. Everything needs rigorous testing. It is not currently recommended for production enterprise environments without manual validation.
+---
+
+## Limitations & Cautions (Same as Previous)
+
+* **Information Loss from Quantization:** Compressing 32-bit floating-point vectors (1536 bytes) into 1-bit boolean vectors (48 bytes) introduces mathematical precision loss. It works well for matching concrete codebase symbols, functions, and keywords, but performs worse than unquantized float cosine similarity on highly abstract semantic queries.
+* **Scale Limitations:** POPCNT (Hamming distance) search runs brute-force in-memory. This is highly suitable for codebase-scale data (up to a few million chunks), but will hit a performance ceiling at web scale.
+* **Experimental Warning:** This architecture is experimental and currently in active development. It is not recommended for production environments without manual verification of the retrieved context.
